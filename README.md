@@ -1,14 +1,14 @@
-# nRF52840 DK DW1000 SS-TWR
+# nRF52840 DK DW1000 DS-TWR
 
 This repository is a minimal Zephyr app for `DW1000/DWM1000`
-single-sided two-way ranging (SS-TWR) from an `nrf52840dk` over `SPI`.
+double-sided two-way ranging (DS-TWR) from an `nrf52840dk` over `SPI`.
 
 The application:
 
 - configures `spi2` on the DK
 - initializes the DW1000 through direct register access
 - supports a compile-time `tag` or `anchor` role
-- exchanges `POLL` / `RESP` frames
+- exchanges `POLL` / `RESP` / `FINAL` frames
 - uses hardware TX/RX timestamps for distance calculation
 
 ## Wiring In This Repo

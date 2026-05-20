@@ -57,16 +57,20 @@ constexpr uint16_t DW1000_ANCHOR_ADDR = 0x4321U;
 
 constexpr uint8_t POLL_MSG = 0x01U;
 constexpr uint8_t RESP_MSG = 0x02U;
+constexpr uint8_t FINAL_MSG = 0x03U;
 
 constexpr uint64_t DW1000_TIMESTAMP_MASK = 0xFFFFFFFFFFULL;
 constexpr double DW1000_TIME_UNITS = 1.0 / (499.2e6 * 128.0);
 constexpr double SPEED_OF_LIGHT_M_S = 299702547.0;
+constexpr double MAX_NEGATIVE_TOF_DTU_CLAMP = 512.0;
 constexpr uint32_t UUS_TO_DWT_TIME = 65536U;
 constexpr uint32_t POLL_PERIOD_MS = 1000U;
 constexpr uint32_t RESP_TX_DELAY_UUS = 8000U;
+constexpr uint32_t FINAL_TX_DELAY_UUS = 8000U;
 constexpr uint32_t RESP_RX_TIMEOUT_UUS = 12000U;
+constexpr uint32_t FINAL_RX_TIMEOUT_UUS = 12000U;
 constexpr uint32_t TX_WAIT_TIMEOUT_MS = 100U;
-constexpr uint32_t RX_WAIT_TIMEOUT_MS = 150U;
+constexpr uint32_t RX_WAIT_TIMEOUT_MS = 200U;
 
 constexpr uint8_t FRAME_CTRL_0 = 0x41U;
 constexpr uint8_t FRAME_CTRL_1 = 0x88U;
@@ -74,8 +78,10 @@ constexpr uint8_t FRAME_CTRL_1 = 0x88U;
 constexpr size_t IEEE_HDR_LEN = 9U;
 constexpr size_t FRAME_TYPE_INDEX = IEEE_HDR_LEN;
 constexpr size_t RESP_TS_PAYLOAD_LEN = 10U;
+constexpr size_t FINAL_TS_PAYLOAD_LEN = 15U;
 constexpr size_t POLL_FRAME_LEN = IEEE_HDR_LEN + 1U;
 constexpr size_t RESP_FRAME_LEN = IEEE_HDR_LEN + 1U + RESP_TS_PAYLOAD_LEN;
+constexpr size_t FINAL_FRAME_LEN = IEEE_HDR_LEN + 1U + FINAL_TS_PAYLOAD_LEN;
 constexpr size_t RX_BUFFER_SIZE = 64U;
 
 struct dw1000_context {
@@ -708,7 +714,7 @@ static int send_poll(uint8_t *seq, uint64_t *poll_tx_ts)
 	return 0;
 }
 
-static int wait_for_response(uint8_t expected_seq, uint64_t *resp_rx_ts, uint64_t *poll_rx_ts_anchor, uint64_t *resp_tx_ts_anchor)
+static int wait_for_response(uint8_t expected_seq, uint64_t *resp_rx_ts)
 {
 	uint8_t frame[RX_BUFFER_SIZE] = {0};
 	size_t frame_len = 0U;
@@ -754,11 +760,58 @@ static int wait_for_response(uint8_t expected_seq, uint64_t *resp_rx_ts, uint64_
 		return -EBADMSG;
 	}
 
-	*poll_rx_ts_anchor = read_ts40(&frame[FRAME_TYPE_INDEX + 1]);
-	*resp_tx_ts_anchor = read_ts40(&frame[FRAME_TYPE_INDEX + 6]);
+	printk("TAG: received RESP seq=%u rx_ts=%llu\n", expected_seq, *resp_rx_ts);
 
-	printk("TAG: received RESP seq=%u rx_ts=%llu poll_rx_ts=%llu resp_tx_ts=%llu\n",
-	       expected_seq, *resp_rx_ts, *poll_rx_ts_anchor, *resp_tx_ts_anchor);
+	return 0;
+}
+
+static int send_final(uint8_t seq, uint64_t poll_tx_ts, uint64_t resp_rx_ts, uint64_t *final_tx_ts)
+{
+	uint8_t frame[FINAL_FRAME_LEN] = {0};
+	uint8_t *payload = frame_header(frame, DW1000_TAG_ADDR, DW1000_ANCHOR_ADDR, seq);
+	uint64_t final_tx_time_raw = resp_rx_ts + (static_cast<uint64_t>(FINAL_TX_DELAY_UUS) * UUS_TO_DWT_TIME);
+	uint32_t dx_time = static_cast<uint32_t>((final_tx_time_raw >> 8) & 0xFFFFFFFFUL);
+	uint64_t programmed_final_tx_ts = ((static_cast<uint64_t>(dx_time & 0xFFFFFFFEUL)) << 8) + DW1000_TX_ANT_DLY;
+	uint64_t now_ts;
+	uint64_t delta_dtu;
+	int ret;
+
+	payload[0] = FINAL_MSG;
+	write_ts40(&payload[1], poll_tx_ts);
+	write_ts40(&payload[6], resp_rx_ts);
+	write_ts40(&payload[11], programmed_final_tx_ts);
+
+	dw1000_disable_txrx();
+	dw1000_write_sys_status(DWT_SYS_STATUS_ALL_TX | DWT_SYS_STATUS_ALL_RX_GOOD |
+				 DWT_SYS_STATUS_ALL_RX_ERR | DWT_SYS_STATUS_ALL_RX_TO);
+
+	ret = dw1000_prepare_tx(frame, sizeof(frame));
+	if (ret < 0) {
+		return ret;
+	}
+
+	now_ts = dw1000_reg_read_u40(DWT_SYS_TIME_ID, DWT_SYS_TIME_OFFSET);
+	delta_dtu = dw1000_timestamp_diff(final_tx_time_raw, now_ts);
+	if (delta_dtu < (2U * UUS_TO_DWT_TIME)) {
+		printk("TAG: final slot too close seq=%u now=%llu target=%llu delta_dtu=%llu\n",
+		       seq, now_ts, final_tx_time_raw, delta_dtu);
+		return -EAGAIN;
+	}
+
+	dw1000_reg_write_u32(DWT_DX_TIME_ID, 1, dx_time);
+	dw1000_reg_write_u8(DWT_SYS_CTRL_ID, DWT_SYS_CTRL_OFFSET, DWT_SYS_CTRL_TXSTRT | DWT_SYS_CTRL_TXDLYS);
+
+	ret = dw1000_wait_for_tx_complete(TX_WAIT_TIMEOUT_MS);
+	if (ret < 0) {
+		uint64_t status = dw1000_read_sys_status();
+
+		printk("TAG: delayed FINAL TX failed: %d status=0x%08llx now=%llu target=%llu\n",
+		       ret, status, dw1000_reg_read_u40(DWT_SYS_TIME_ID, DWT_SYS_TIME_OFFSET), final_tx_time_raw);
+		return ret;
+	}
+
+	*final_tx_ts = get_tx_timestamp();
+	printk("TAG: sent FINAL seq=%u final_tx_ts=%llu\n", seq, *final_tx_ts);
 
 	return 0;
 }
@@ -809,20 +862,105 @@ static int send_response(uint8_t seq, uint64_t poll_rx_ts)
 		return ret;
 	}
 
-	printk("ANCHOR: sent RESP seq=%u poll_rx_ts=%llu resp_tx_ts=%llu\n", seq, poll_rx_ts, resp_tx_ts);
+	return 0;
+}
+
+static int wait_for_final(uint8_t expected_seq,
+			  uint64_t *final_rx_ts,
+			  uint64_t *poll_tx_ts_tag,
+			  uint64_t *resp_rx_ts_tag,
+			  uint64_t *final_tx_ts_tag)
+{
+	uint8_t frame[RX_BUFFER_SIZE] = {0};
+	size_t frame_len = 0U;
+	uint16_t src;
+	uint16_t dst;
+	int ret;
+
+	dw1000_disable_txrx();
+	dw1000_enable_rx(dw1000_us_to_rx_timeout_uus(FINAL_RX_TIMEOUT_UUS));
+
+	ret = dw1000_wait_for_rx_frame(frame, &frame_len, RX_WAIT_TIMEOUT_MS);
+	if (ret < 0) {
+		printk("ANCHOR: final wait failed: %d\n", ret);
+		return ret;
+	}
+
+	*final_rx_ts = get_rx_timestamp();
+
+	if (frame_len < FINAL_FRAME_LEN) {
+		printk("ANCHOR: short FINAL frame len=%u\n", static_cast<unsigned int>(frame_len));
+		return -EMSGSIZE;
+	}
+
+	if (frame[0] != FRAME_CTRL_0 || frame[1] != FRAME_CTRL_1) {
+		printk("ANCHOR: bad FINAL frame control\n");
+		return -EBADMSG;
+	}
+
+	if (frame[2] != expected_seq) {
+		printk("ANCHOR: wrong FINAL sequence got=%u expected=%u\n", frame[2], expected_seq);
+		return -EBADMSG;
+	}
+
+	src = sys_get_le16(&frame[7]);
+	dst = sys_get_le16(&frame[5]);
+	if (src != DW1000_TAG_ADDR || dst != DW1000_ANCHOR_ADDR) {
+		printk("ANCHOR: wrong FINAL addresses src=0x%04x dst=0x%04x\n", src, dst);
+		return -EBADMSG;
+	}
+
+	if (frame[FRAME_TYPE_INDEX] != FINAL_MSG) {
+		printk("ANCHOR: wrong FINAL frame type=0x%02x\n", frame[FRAME_TYPE_INDEX]);
+		return -EBADMSG;
+	}
+
+	*poll_tx_ts_tag = read_ts40(&frame[FRAME_TYPE_INDEX + 1]);
+	*resp_rx_ts_tag = read_ts40(&frame[FRAME_TYPE_INDEX + 6]);
+	*final_tx_ts_tag = read_ts40(&frame[FRAME_TYPE_INDEX + 11]);
+
+	printk("ANCHOR: received FINAL seq=%u final_rx_ts=%llu poll_tx_ts=%llu resp_rx_ts=%llu final_tx_ts=%llu\n",
+	       expected_seq, *final_rx_ts, *poll_tx_ts_tag, *resp_rx_ts_tag, *final_tx_ts_tag);
+
 	return 0;
 }
 #endif
 
-#if TAG_MODE
+#if TAG_MODE || ANCHOR_MODE
 static double calculate_distance(uint64_t poll_tx_ts_tag,
 				 uint64_t resp_rx_ts_tag,
+				 uint64_t final_tx_ts_tag,
 				 uint64_t poll_rx_ts_anchor,
-				 uint64_t resp_tx_ts_anchor)
+				 uint64_t resp_tx_ts_anchor,
+				 uint64_t final_rx_ts_anchor)
 {
-	uint64_t round_trip_time = dw1000_timestamp_diff(resp_rx_ts_tag, poll_tx_ts_tag);
-	uint64_t reply_time = dw1000_timestamp_diff(resp_tx_ts_anchor, poll_rx_ts_anchor);
-	double tof_dtu = (static_cast<double>(round_trip_time) - static_cast<double>(reply_time)) / 2.0;
+	double ra = static_cast<double>(dw1000_timestamp_diff(resp_rx_ts_tag, poll_tx_ts_tag));
+	double rb = static_cast<double>(dw1000_timestamp_diff(final_rx_ts_anchor, resp_tx_ts_anchor));
+	double da = static_cast<double>(dw1000_timestamp_diff(final_tx_ts_tag, resp_rx_ts_tag));
+	double db = static_cast<double>(dw1000_timestamp_diff(resp_tx_ts_anchor, poll_rx_ts_anchor));
+	double denom = ra + rb + da + db;
+
+	if (denom <= 0.0) {
+		return -1.0;
+	}
+
+	double tof_dtu = ((ra * rb) - (da * db)) / denom;
+
+	if (tof_dtu < 0.0 && tof_dtu > -MAX_NEGATIVE_TOF_DTU_CLAMP) {
+		int32_t tof_milli = static_cast<int32_t>((-tof_dtu * 1000.0) + 0.5);
+
+		printk("ANCHOR: clamping small negative ToF tof_dtu=-%d.%03d\n",
+		       tof_milli / 1000, tof_milli % 1000);
+		tof_dtu = 0.0;
+	}
+
+	if (tof_dtu < 0.0) {
+		int32_t tof_milli = static_cast<int32_t>((-tof_dtu * 1000.0) + 0.5);
+
+		printk("ANCHOR: negative ToF tof_dtu=-%d.%03d\n",
+		       tof_milli / 1000, tof_milli % 1000);
+		return -1.0;
+	}
 
 	return tof_dtu * DW1000_TIME_UNITS * SPEED_OF_LIGHT_M_S;
 }
@@ -830,7 +968,7 @@ static double calculate_distance(uint64_t poll_tx_ts_tag,
 static void print_distance(double distance_m)
 {
 	if (distance_m < 0.0) {
-		printk("TAG: invalid negative distance\n");
+		printk("distance: invalid negative value\n");
 		return;
 	}
 
@@ -838,7 +976,7 @@ static void print_distance(double distance_m)
 	int32_t whole = mm / 1000;
 	int32_t frac = mm % 1000;
 
-	printk("TAG: distance=%d.%03d m\n", whole, frac);
+	printk("distance=%d.%03d m\n", whole, frac);
 }
 #endif
 
@@ -850,6 +988,12 @@ static void anchor_rx_loop(void)
 
 	while (true) {
 		int ret;
+		uint64_t resp_tx_ts = 0U;
+		uint64_t final_rx_ts = 0U;
+		uint64_t poll_tx_ts_tag = 0U;
+		uint64_t resp_rx_ts_tag = 0U;
+		uint64_t final_tx_ts_tag = 0U;
+		double distance_m;
 
 		dw1000_disable_txrx();
 		dw1000_enable_rx(0);
@@ -877,11 +1021,38 @@ static void anchor_rx_loop(void)
 		uint8_t seq = frame[2];
 		uint64_t poll_rx_ts = get_rx_timestamp();
 
-		ret = send_response(seq, poll_rx_ts);
-		if (ret < 0) {
-			printk("ANCHOR: send_response failed: %d\n", ret);
+			ret = send_response(seq, poll_rx_ts);
+			if (ret < 0) {
+				printk("ANCHOR: send_response failed: %d\n", ret);
+				continue;
+			}
+
+			resp_tx_ts = get_tx_timestamp();
+
+			ret = wait_for_final(seq, &final_rx_ts, &poll_tx_ts_tag, &resp_rx_ts_tag, &final_tx_ts_tag);
+			if (ret < 0) {
+				continue;
+			}
+
+			printk("ANCHOR: received POLL seq=%u poll_rx_ts=%llu resp_tx_ts=%llu\n",
+			       seq, poll_rx_ts, resp_tx_ts);
+
+		distance_m = calculate_distance(poll_tx_ts_tag,
+					       resp_rx_ts_tag,
+					       final_tx_ts_tag,
+					       poll_rx_ts,
+					       resp_tx_ts,
+					       final_rx_ts);
+		printk("ANCHOR: Ra=%llu Rb=%llu Da=%llu Db=%llu\n",
+		       dw1000_timestamp_diff(resp_rx_ts_tag, poll_tx_ts_tag),
+		       dw1000_timestamp_diff(final_rx_ts, resp_tx_ts),
+		       dw1000_timestamp_diff(final_tx_ts_tag, resp_rx_ts_tag),
+		       dw1000_timestamp_diff(resp_tx_ts, poll_rx_ts));
+		if (distance_m >= 0.0) {
+			printk("ANCHOR: ");
+			print_distance(distance_m);
 		} else {
-			printk("ANCHOR: received POLL seq=%u poll_rx_ts=%llu\n", seq, poll_rx_ts);
+			printk("ANCHOR: invalid distance result\n");
 		}
 	}
 }
@@ -903,23 +1074,22 @@ int main(void)
 		uint8_t seq = 0U;
 		uint64_t poll_tx_ts = 0U;
 		uint64_t resp_rx_ts = 0U;
-		uint64_t poll_rx_ts_anchor = 0U;
-		uint64_t resp_tx_ts_anchor = 0U;
-		double distance_m;
+		uint64_t final_tx_ts = 0U;
 
 		gpio_pin_toggle_dt(&led);
 
 		ret = send_poll(&seq, &poll_tx_ts);
 		if (ret == 0) {
-			ret = wait_for_response(seq, &resp_rx_ts, &poll_rx_ts_anchor, &resp_tx_ts_anchor);
+			ret = wait_for_response(seq, &resp_rx_ts);
 		}
 
 		if (ret == 0) {
-			distance_m = calculate_distance(poll_tx_ts, resp_rx_ts, poll_rx_ts_anchor, resp_tx_ts_anchor);
-			printk("TAG: round_trip=%llu reply=%llu\n",
-			       dw1000_timestamp_diff(resp_rx_ts, poll_tx_ts),
-			       dw1000_timestamp_diff(resp_tx_ts_anchor, poll_rx_ts_anchor));
-			print_distance(distance_m);
+			ret = send_final(seq, poll_tx_ts, resp_rx_ts, &final_tx_ts);
+		}
+
+		if (ret == 0) {
+			printk("TAG: DS-TWR exchange complete seq=%u poll_tx=%llu resp_rx=%llu final_tx=%llu\n",
+			       seq, poll_tx_ts, resp_rx_ts, final_tx_ts);
 		}
 
 		k_sleep(K_MSEC(POLL_PERIOD_MS));
