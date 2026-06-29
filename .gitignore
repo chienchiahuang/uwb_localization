@@ -1,7 +1,9 @@
 build/
+output/
 .vscode/
 .DS_Store
 src/.DS_Store
 src/bdi-agent/.DS_Store
 embedded-bdi_v1_1/.DS_Store
 embedded-bdi_v1_1/lib/.DS_Store
+*.DS_Store
